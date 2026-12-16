@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -196,6 +197,7 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   List<Offset> _currentPoints = [];
   Color _selectedColor = Colors.white;
   double _strokeWidth = 5.0;
+  bool _isDrawing = false; // Khóa cuộn trang khi đang chạm vào khung vẽ
 
   // Tab 2: Ảnh
   Uint8List? _selectedImageBytes;
@@ -597,6 +599,10 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     ];
 
     return SingleChildScrollView(
+      // Khóa cuộn hoàn toàn khi người dùng đang chạm ngón tay trong vùng vẽ
+      physics: _isDrawing
+          ? const NeverScrollableScrollPhysics()
+          : const ClampingScrollPhysics(),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: Column(
         children: [
@@ -682,54 +688,83 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
             ),
           ),
           const SizedBox(height: 10),
-          Container(
-            width: bandWidth,
-            height: bandHeight,
-            decoration: BoxDecoration(
-              color: Colors.black,
-              borderRadius: BorderRadius.circular(95),
-              border: Border.all(
-                color: _targetIndex == 0
-                    ? const Color(0xFFFF6B9D)
-                    : const Color(0xFF1DB954),
-                width: 3,
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: (_targetIndex == 0
-                          ? const Color(0xFFFF6B9D)
-                          : const Color(0xFF1DB954))
-                      .withValues(alpha: 0.25),
-                  blurRadius: 20,
-                  spreadRadius: 2,
+          // Khung vẽ độc lập cảm ứng: chặn tuyệt đối sự kiện cuộn màn hình
+          Listener(
+            onPointerDown: (_) {
+              if (!_isDrawing) setState(() => _isDrawing = true);
+            },
+            onPointerUp: (_) {
+              if (_isDrawing) setState(() => _isDrawing = false);
+            },
+            onPointerCancel: (_) {
+              if (_isDrawing) setState(() => _isDrawing = false);
+            },
+            child: Container(
+              width: bandWidth,
+              height: bandHeight,
+              decoration: BoxDecoration(
+                color: Colors.black,
+                borderRadius: BorderRadius.circular(95),
+                border: Border.all(
+                  color: _targetIndex == 0
+                      ? const Color(0xFFFF6B9D)
+                      : const Color(0xFF1DB954),
+                  width: 3,
                 ),
-              ],
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(92),
-              child: GestureDetector(
-                onPanStart: (details) {
-                  setState(() {
-                    _currentPoints = [details.localPosition];
-                    _strokes.add(StrokeModel(
-                      points: _currentPoints,
-                      color: _selectedColor,
-                      strokeWidth: _strokeWidth,
-                    ));
-                  });
-                },
-                onPanUpdate: (details) {
-                  final pos = details.localPosition;
-                  if (pos.dx >= 0 &&
-                      pos.dx <= bandWidth &&
-                      pos.dy >= 0 &&
-                      pos.dy <= bandHeight) {
-                    setState(() => _currentPoints.add(pos));
-                  }
-                },
-                child: CustomPaint(
-                  painter: MultiColorStrokePainter(_strokes),
-                  size: const Size(bandWidth, bandHeight),
+                boxShadow: [
+                  BoxShadow(
+                    color: (_targetIndex == 0
+                            ? const Color(0xFFFF6B9D)
+                            : const Color(0xFF1DB954))
+                        .withValues(alpha: 0.25),
+                    blurRadius: 20,
+                    spreadRadius: 2,
+                  ),
+                ],
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(92),
+                child: RawGestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  gestures: <Type, GestureRecognizerFactory>{
+                    _EagerPanGestureRecognizer:
+                        GestureRecognizerFactoryWithHandlers<
+                            _EagerPanGestureRecognizer>(
+                      () => _EagerPanGestureRecognizer(),
+                      (_EagerPanGestureRecognizer instance) {
+                        instance.onStart = (details) {
+                          setState(() {
+                            _isDrawing = true;
+                            _currentPoints = [details.localPosition];
+                            _strokes.add(StrokeModel(
+                              points: _currentPoints,
+                              color: _selectedColor,
+                              strokeWidth: _strokeWidth,
+                            ));
+                          });
+                        };
+                        instance.onUpdate = (details) {
+                          final pos = details.localPosition;
+                          if (pos.dx >= 0 &&
+                              pos.dx <= bandWidth &&
+                              pos.dy >= 0 &&
+                              pos.dy <= bandHeight) {
+                            setState(() => _currentPoints.add(pos));
+                          }
+                        };
+                        instance.onEnd = (_) {
+                          setState(() => _isDrawing = false);
+                        };
+                        instance.onCancel = () {
+                          setState(() => _isDrawing = false);
+                        };
+                      },
+                    ),
+                  },
+                  child: CustomPaint(
+                    painter: MultiColorStrokePainter(_strokes),
+                    size: const Size(bandWidth, bandHeight),
+                  ),
                 ),
               ),
             ),
@@ -1318,6 +1353,20 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   String _formatClockNow() {
     final now = DateTime.now();
     return '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+  }
+}
+
+// ============================================================================
+// CUSTOM GESTURE RECOGNIZER (LOCK SCROLL WHILE DRAWING)
+// ============================================================================
+
+/// GestureRecognizer giành quyền ưu tiên tuyệt đối ngay khi chạm ngón tay,
+/// ngăn chặn SingleChildScrollView chiếm mất thao tác vuốt dọc.
+class _EagerPanGestureRecognizer extends PanGestureRecognizer {
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    super.addAllowedPointer(event);
+    resolve(GestureDisposition.accepted);
   }
 }
 
