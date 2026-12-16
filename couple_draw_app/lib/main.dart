@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -182,6 +183,10 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   static const String firebaseUrl =
       'https://noticat-4a3a4-default-rtdb.asia-southeast1.firebasedatabase.app/';
 
+  // Cầu nối Native Android đẩy BigPictureStyle sang Mi Band 10 / 11
+  static const MethodChannel _miBandChannel =
+      MethodChannel('com.noticat.miband/notify');
+
   static const double bandWidth = 190.0;
   static const double bandHeight = 446.0;
 
@@ -197,15 +202,16 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   List<Offset> _currentPoints = [];
   Color _selectedColor = Colors.white;
   double _strokeWidth = 5.0;
-  bool _isDrawing = false; // Khóa cuộn trang khi đang chạm vào khung vẽ
+  bool _isDrawing = false;
 
   // Tab 2: Ảnh
   Uint8List? _selectedImageBytes;
   String? _compressedBase64Image;
 
-  // Tab 3: Mặt đồng hồ
+  // Tab 3: Mặt đồng hồ & Theo dõi đồng bộ Mi Band
   BandContent? _myBandContent;
   BandContent? _partnerBandContent;
+  int _lastPushedTimestamp = 0;
 
   String _statusMessage = 'Sẵn sàng kết nối Mi Band 10/11';
   bool _isSending = false;
@@ -229,6 +235,7 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     if (savedRoom != null && savedRoom.isNotEmpty) {
       _roomController.text = savedRoom;
     }
+    _lastPushedTimestamp = prefs.getInt('last_pushed_ts') ?? 0;
 
     if (!mounted) return;
     setState(() => _myDeviceId = id!);
@@ -247,6 +254,58 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     _pollingTimer?.cancel();
     _roomController.dispose();
     super.dispose();
+  }
+
+  // --------------------------------------------------------------------------
+  // MI BAND 10 / 11 BRIDGE (BIGPICTURE NOTIFICATION PUSH)
+  // --------------------------------------------------------------------------
+
+  Future<Uint8List?> _renderContentToPngBytes(BandContent content) async {
+    if (content.type == 'image' && content.imageBase64 != null) {
+      try {
+        return base64Decode(content.imageBase64!);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    // Kết xuất nét vẽ đa sắc thành ảnh bitmap PNG nền đen cho Mi Band
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, bandWidth, bandHeight),
+    );
+
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, bandWidth, bandHeight),
+      Paint()..color = Colors.black,
+    );
+
+    final painter = MultiColorStrokePainter(content.strokes);
+    painter.paint(canvas, const Size(bandWidth, bandHeight));
+
+    final picture = recorder.endRecording();
+    final img =
+        await picture.toImage(bandWidth.toInt(), bandHeight.toInt());
+    final byteData = await img.toByteData(format: ui.ImageByteFormat.png);
+    return byteData?.buffer.asUint8List();
+  }
+
+  Future<void> _pushContentToMiBand(
+    BandContent content, {
+    String senderLabel = 'Người ấy',
+  }) async {
+    try {
+      final pngBytes = await _renderContentToPngBytes(content);
+      if (pngBytes == null) return;
+
+      await _miBandChannel.invokeMethod('sendDrawingToBand', {
+        'imageBytes': pngBytes,
+        'sender': senderLabel,
+      });
+    } catch (e) {
+      debugPrint('Lỗi đẩy dữ liệu sang Mi Band: $e');
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -279,10 +338,18 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
       final response = await request.close();
 
       if (response.statusCode == 200) {
+        if (_targetIndex == 1) {
+          // Gửi thẳng lên đồng hồ của chính mình
+          _lastPushedTimestamp = content.updatedAt;
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setInt('last_pushed_ts', _lastPushedTimestamp);
+          await _pushContentToMiBand(content, senderLabel: 'Noticat (Bạn)');
+        }
+
         setState(() {
           _statusMessage = _targetIndex == 0
               ? 'Đã gửi tới đồng hồ của đối phương!'
-              : 'Đã cập nhật lên đồng hồ của bạn!';
+              : 'Đã đẩy thẳng lên Mi Band của bạn!';
           if (_targetIndex == 1) {
             _myBandContent = content;
           }
@@ -340,6 +407,16 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
             }
           }
         });
+
+        // Tự động đẩy sang Mi Band khi phát hiện hình vẽ/ảnh mới từ đối phương
+        if (latestForMe != null &&
+            latestForMe!.updatedAt > _lastPushedTimestamp &&
+            latestForMe!.senderId != _myDeviceId) {
+          _lastPushedTimestamp = latestForMe!.updatedAt;
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setInt('last_pushed_ts', _lastPushedTimestamp);
+          await _pushContentToMiBand(latestForMe!, senderLabel: 'Người ấy');
+        }
 
         if (mounted) {
           setState(() {
@@ -599,7 +676,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     ];
 
     return SingleChildScrollView(
-      // Khóa cuộn hoàn toàn khi người dùng đang chạm ngón tay trong vùng vẽ
       physics: _isDrawing
           ? const NeverScrollableScrollPhysics()
           : const ClampingScrollPhysics(),
@@ -688,7 +764,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
             ),
           ),
           const SizedBox(height: 10),
-          // Khung vẽ độc lập cảm ứng: chặn tuyệt đối sự kiện cuộn màn hình
           Listener(
             onPointerDown: (_) {
               if (!_isDrawing) setState(() => _isDrawing = true);
@@ -948,15 +1023,39 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
         children: [
           _glassCard(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            child: const Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Icon(Icons.sensors_rounded,
-                    color: Color(0xFF1DB954), size: 16),
-                SizedBox(width: 8),
-                Text(
-                  'Mô phỏng trực tiếp 2 mặt đồng hồ Mi Band',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                const Row(
+                  children: [
+                    Icon(Icons.sensors_rounded,
+                        color: Color(0xFF1DB954), size: 16),
+                    SizedBox(width: 8),
+                    Text(
+                      'Mô phỏng 2 mặt đồng hồ',
+                      style:
+                          TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                  ],
+                ),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: const Color(0xFF1DB954),
+                  ),
+                  onPressed: _myBandContent == null
+                      ? null
+                      : () async {
+                          await _pushContentToMiBand(
+                            _myBandContent!,
+                            senderLabel: 'Noticat Test',
+                          );
+                          setState(() => _statusMessage =
+                              'Đã đẩy lại ảnh sang Mi Band 10/11!');
+                        },
+                  icon: const Icon(Icons.watch_rounded, size: 15),
+                  label: const Text('Đẩy lại Band',
+                      style: TextStyle(fontSize: 11)),
                 ),
               ],
             ),
@@ -1178,6 +1277,33 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
         const SizedBox(height: 12),
         _glassCard(
           padding: const EdgeInsets.all(14),
+          child: const Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.watch_rounded,
+                      color: Color(0xFF1DB954), size: 20),
+                  SizedBox(width: 8),
+                  Text(
+                    'Hướng dẫn đồng bộ Mi Band 10 / 11',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ),
+              SizedBox(height: 6),
+              Text(
+                '1. Mở ứng dụng Mi Fitness -> Thiết bị -> Thông báo ứng dụng.\n'
+                '2. Bật quyền nhận thông báo cho Noticat.\n'
+                '3. Mỗi khi có hình vẽ mới, ảnh sẽ tự động hiển thị trên màn hình Mi Band.',
+                style: TextStyle(fontSize: 11.5, color: Colors.white70),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        _glassCard(
+          padding: const EdgeInsets.all(14),
           child: Row(
             children: [
               const Icon(Icons.fingerprint_rounded,
@@ -1360,8 +1486,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
 // CUSTOM GESTURE RECOGNIZER (LOCK SCROLL WHILE DRAWING)
 // ============================================================================
 
-/// GestureRecognizer giành quyền ưu tiên tuyệt đối ngay khi chạm ngón tay,
-/// ngăn chặn SingleChildScrollView chiếm mất thao tác vuốt dọc.
 class _EagerPanGestureRecognizer extends PanGestureRecognizer {
   @override
   void addAllowedPointer(PointerDownEvent event) {
