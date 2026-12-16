@@ -31,7 +31,7 @@ class StrokeModel {
 
   Map<String, dynamic> toJson() => {
         'p': points.map((pt) => [pt.dx.round(), pt.dy.round()]).toList(),
-        'c': color.toARGB32(),
+        'c': color.value,
         'w': strokeWidth,
       };
 
@@ -181,7 +181,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   static const String firebaseUrl =
       'https://noticat-4a3a4-default-rtdb.asia-southeast1.firebasedatabase.app/';
 
-  // Kích thước chuẩn tỉ lệ màn hình viên thuốc Xiaomi Mi Band 10 (1 : 2.35)
   static const double bandWidth = 190.0;
   static const double bandHeight = 446.0;
 
@@ -190,25 +189,23 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
 
   String _myDeviceId = '';
   int _currentTab = 0;
+  int _targetIndex = 0; // 0 = Đối phương, 1 = Của mình
 
-  // 0 = Đồng hồ của đối phương, 1 = Đồng hồ của mình
-  int _targetIndex = 0;
-
-  // Trạng thái Tab 1: Vẽ
+  // Tab 1: Vẽ
   final List<StrokeModel> _strokes = [];
   List<Offset> _currentPoints = [];
   Color _selectedColor = Colors.white;
   double _strokeWidth = 5.0;
 
-  // Trạng thái Tab 2: Chụp & Chọn ảnh
+  // Tab 2: Ảnh
   Uint8List? _selectedImageBytes;
   String? _compressedBase64Image;
 
-  // Trạng thái Tab 3: Dữ liệu 2 mặt đồng hồ Mi Band 10
+  // Tab 3: Mặt đồng hồ
   BandContent? _myBandContent;
   BandContent? _partnerBandContent;
 
-  String _statusMessage = 'Sẵn sàng kết nối Mi Band 10';
+  String _statusMessage = 'Sẵn sàng kết nối Mi Band 10/11';
   bool _isSending = false;
   Timer? _pollingTimer;
 
@@ -222,7 +219,8 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     final prefs = await SharedPreferences.getInstance();
     var id = prefs.getString('noticat_device_id');
     if (id == null || id.isEmpty) {
-      id = 'dev_${DateTime.now().millisecondsSinceEpoch}_${math.Random().nextInt(9999)}';
+      id =
+          'dev_${DateTime.now().millisecondsSinceEpoch}_${math.Random().nextInt(9999)}';
       await prefs.setString('noticat_device_id', id);
     }
     final savedRoom = prefs.getString('noticat_room_code');
@@ -230,6 +228,7 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
       _roomController.text = savedRoom;
     }
 
+    if (!mounted) return;
     setState(() => _myDeviceId = id!);
     _fetchRoomState();
     _pollingTimer =
@@ -266,8 +265,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     });
 
     try {
-      // Nếu gửi cho đối phương -> lưu vào node 'for_partner_from_{myDeviceId}'
-      // Nếu gửi cho chính mình -> lưu vào node 'self_{myDeviceId}'
       final String nodeKey = _targetIndex == 0
           ? 'for_partner_from_$_myDeviceId'
           : 'self_$_myDeviceId';
@@ -323,9 +320,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
           if (value is Map<String, dynamic>) {
             final item = BandContent.fromJson(value);
 
-            // Nội dung hiển thị trên ĐỒNG HỒ CỦA BẠN:
-            // 1. Do chính bạn tự gửi lên (self_myDeviceId)
-            // 2. Hoặc do đối phương gửi tới cho bạn (for_partner_from_OTHER)
             if (key == 'self_$_myDeviceId' ||
                 (key.startsWith('for_partner_from_') &&
                     item.senderId != _myDeviceId)) {
@@ -335,9 +329,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
               }
             }
 
-            // Nội dung hiển thị trên ĐỒNG HỒ CỦA ĐỐI PHƯƠNG:
-            // 1. Do bạn gửi cho đối phương (for_partner_from_myDeviceId)
-            // 2. Hoặc do đối phương tự gửi lên đồng hồ của họ (self_OTHER)
             if (key == 'for_partner_from_$_myDeviceId' ||
                 (key.startsWith('self_') && item.senderId != _myDeviceId)) {
               if (latestForPartner == null ||
@@ -355,13 +346,11 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
           });
         }
       }
-    } catch (_) {
-      // Bỏ qua lỗi mạng tạm thời khi polling ngầm
-    }
+    } catch (_) {}
   }
 
   // --------------------------------------------------------------------------
-  // IMAGE PICKING & COMPRESSION FOR MI BAND 10
+  // IMAGE PICKING & COMPRESSION
   // --------------------------------------------------------------------------
 
   Future<void> _pickAndCompressImage(ImageSource source) async {
@@ -376,11 +365,9 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
       if (picked == null) return;
 
       final bytes = await picked.readAsBytes();
-
-      // Nén thêm bằng dart:ui để đảm bảo payload JSON nhẹ cho Firebase REST API
       final codec = await ui.instantiateImageCodec(
         bytes,
-        targetWidth: 210,
+        targetWidth: 200,
       );
       final frame = await codec.getNextFrame();
       final byteData =
@@ -392,11 +379,11 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
           _selectedImageBytes = finalBytes;
           _compressedBase64Image = base64Encode(finalBytes);
           _statusMessage =
-              'Đã chuẩn bị ảnh (${(finalBytes.length / 1024).toStringAsFixed(1)} KB)';
+              'Đã nén ảnh (${(finalBytes.length / 1024).toStringAsFixed(1)} KB)';
         });
       }
     } catch (e) {
-      setState(() => _statusMessage = 'Không thể mở ảnh: $e');
+      setState(() => _statusMessage = 'Lỗi truy cập ảnh/camera: $e');
     }
   }
 
@@ -410,15 +397,12 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
       resizeToAvoidBottomInset: false,
       body: Stack(
         children: [
-          // 1. NỀN ĐỘNG (ANIMATED BACKGROUND)
           Positioned.fill(
             child: AnimatedBackgroundLayer(
               theme: widget.bgTheme,
               isAmoledBlack: widget.isAmoledBlack,
             ),
           ),
-
-          // 2. NỘI DUNG CHÍNH
           SafeArea(
             child: Column(
               children: [
@@ -444,7 +428,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     );
   }
 
-  // HEADER: LOGO MASCOT + SPOTIFY ROOM BAR + TARGET PILL SELECTOR
   Widget _buildHeader() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
@@ -452,7 +435,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
         children: [
           Row(
             children: [
-              // Logo Mascot Octocat x Snoo
               Container(
                 width: 42,
                 height: 42,
@@ -480,7 +462,7 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
                     ),
                   ),
                   Text(
-                    'Mi Band 10 Sync',
+                    'Mi Band 10 / 11 Sync',
                     style: TextStyle(
                       fontSize: 11,
                       color: Color(0xFF1DB954),
@@ -490,7 +472,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
                 ],
               ),
               const SizedBox(width: 14),
-              // Thanh nhập mã khóa phòng dạng Spotify Search Bar
               Expanded(
                 child: Container(
                   height: 42,
@@ -529,8 +510,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
             ],
           ),
           const SizedBox(height: 10),
-
-          // Bộ chuyển đổi đích đến (Target Selector Pill)
           Container(
             height: 38,
             padding: const EdgeInsets.all(3),
@@ -606,9 +585,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     );
   }
 
-  // --------------------------------------------------------------------------
-  // TAB 1: VẼ & GỬI (MULTI-COLOR CANVAS + MI BAND 10 RATIO)
-  // --------------------------------------------------------------------------
   Widget _buildDrawTab() {
     final colors = [
       Colors.white,
@@ -624,7 +600,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: Column(
         children: [
-          // Bảng màu & công cụ
           _glassCard(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: Column(
@@ -707,8 +682,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
             ),
           ),
           const SizedBox(height: 10),
-
-          // Khung vẽ chuẩn màn hình viên thuốc Mi Band 10
           Container(
             width: bandWidth,
             height: bandHeight,
@@ -762,8 +735,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
             ),
           ),
           const SizedBox(height: 12),
-
-          // Nút Gửi lên đồng hồ
           SizedBox(
             width: 240,
             height: 46,
@@ -813,9 +784,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     );
   }
 
-  // --------------------------------------------------------------------------
-  // TAB 2: CHỤP & GỬI ẢNH (CAMERA + GALLERY + MI BAND 10 CROP PREVIEW)
-  // --------------------------------------------------------------------------
   Widget _buildPhotoTab() {
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
@@ -837,7 +805,8 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
                     onPressed: () =>
                         _pickAndCompressImage(ImageSource.gallery),
                     icon: const Icon(Icons.photo_library_rounded, size: 18),
-                    label: const Text('Thư viện', style: TextStyle(fontSize: 13)),
+                    label:
+                        const Text('Thư viện', style: TextStyle(fontSize: 13)),
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -852,15 +821,14 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
                     ),
                     onPressed: () => _pickAndCompressImage(ImageSource.camera),
                     icon: const Icon(Icons.camera_alt_rounded, size: 18),
-                    label: const Text('Chụp ảnh', style: TextStyle(fontSize: 13)),
+                    label:
+                        const Text('Chụp ảnh', style: TextStyle(fontSize: 13)),
                   ),
                 ),
               ],
             ),
           ),
           const SizedBox(height: 12),
-
-          // Khung xem trước ảnh theo tỉ lệ viên thuốc Mi Band 10
           Container(
             width: bandWidth,
             height: bandHeight,
@@ -886,7 +854,7 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
                             color: Colors.white.withValues(alpha: 0.3)),
                         const SizedBox(height: 8),
                         Text(
-                          'Khung tỷ lệ\nMi Band 10',
+                          'Khung tỷ lệ\nMi Band 10 / 11',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             color: Colors.white.withValues(alpha: 0.4),
@@ -898,7 +866,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
             ),
           ),
           const SizedBox(height: 14),
-
           SizedBox(
             width: 240,
             height: 46,
@@ -938,9 +905,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     );
   }
 
-  // --------------------------------------------------------------------------
-  // TAB 3: MẶT ĐỒNG HỒ (DUAL MI BAND 10 HARDWARE LIVE PREVIEW)
-  // --------------------------------------------------------------------------
   Widget _buildWatchPreviewTab() {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -956,7 +920,7 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
                     color: Color(0xFF1DB954), size: 16),
                 SizedBox(width: 8),
                 Text(
-                  'Mô phỏng trực tiếp 2 mặt đồng hồ Mi Band 10',
+                  'Mô phỏng trực tiếp 2 mặt đồng hồ Mi Band',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                 ),
               ],
@@ -1005,7 +969,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
           ),
         ),
         const SizedBox(height: 8),
-        // Khung vỏ kim loại bo cong đặc trưng của Xiaomi Mi Band 10
         Container(
           padding: const EdgeInsets.all(6),
           decoration: BoxDecoration(
@@ -1039,11 +1002,9 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
               borderRadius: BorderRadius.circular(72),
               child: Stack(
                 children: [
-                  // Nội dung hình vẽ hoặc ảnh
                   Positioned.fill(
                     child: _renderBandContent(content, previewW, previewH),
                   ),
-                  // Thanh giờ hệ thống giả lập của Mi Band 10 trên đỉnh
                   Positioned(
                     top: 12,
                     left: 0,
@@ -1099,11 +1060,11 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
         final bytes = base64Decode(content.imageBase64!);
         return Image.memory(bytes, fit: BoxFit.cover);
       } catch (_) {
-        return const Center(child: Icon(Icons.broken_image, color: Colors.grey));
+        return const Center(
+            child: Icon(Icons.broken_image, color: Colors.grey));
       }
     }
 
-    // Scale tọa độ từ canvas vẽ (bandWidth x bandHeight) sang khung preview
     final scaleX = targetW / bandWidth;
     final scaleY = targetH / bandHeight;
 
@@ -1116,9 +1077,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     );
   }
 
-  // --------------------------------------------------------------------------
-  // TAB 4: CÀI ĐẶT & HÌNH NỀN ĐỘNG
-  // --------------------------------------------------------------------------
   Widget _buildSettingsTab() {
     return ListView(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -1141,7 +1099,7 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
                   'Tối ưu tiết kiệm pin cho màn hình OLED',
                   style: TextStyle(fontSize: 12, color: Colors.white60),
                 ),
-                activeColor: const Color(0xFF1DB954),
+                activeThumbColor: const Color(0xFF1DB954),
                 value: widget.isAmoledBlack,
                 onChanged: widget.onAmoledChanged,
               ),
@@ -1253,9 +1211,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
     );
   }
 
-  // --------------------------------------------------------------------------
-  // FLOATING PILL NAVIGATION BAR & FOOTER
-  // --------------------------------------------------------------------------
   Widget _buildFloatingNavBar() {
     final items = [
       (Icons.brush_rounded, 'Vẽ & Gửi'),
@@ -1367,10 +1322,9 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
 }
 
 // ============================================================================
-// CUSTOM PAINTERS: MASCOT LOGO + MULTI-COLOR STROKES + ANIMATED BACKGROUNDS
+// CUSTOM PAINTERS
 // ============================================================================
 
-/// Vector Logo kết hợp phong cách GitHub Octocat & Reddit Snoo
 class NoticatMascotPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
@@ -1389,7 +1343,6 @@ class NoticatMascotPainter extends CustomPainter {
       ..strokeWidth = 2.2
       ..strokeCap = StrokeCap.round;
 
-    // 1. Ăng-ten cong phong cách Reddit Snoo trên đỉnh đầu
     final antennaPath = Path()
       ..moveTo(cx, cy - h * 0.24)
       ..quadraticBezierTo(cx + w * 0.05, h * 0.12, cx + w * 0.22, h * 0.16);
@@ -1400,7 +1353,6 @@ class NoticatMascotPainter extends CustomPainter {
       Paint()..color = const Color(0xFFFF6B9D),
     );
 
-    // 2. Tai mèo nhọn phong cách Octocat
     final leftEar = Path()
       ..moveTo(cx - w * 0.28, cy - h * 0.08)
       ..lineTo(cx - w * 0.26, cy - h * 0.30)
@@ -1414,31 +1366,29 @@ class NoticatMascotPainter extends CustomPainter {
     canvas.drawPath(leftEar, fillPaint);
     canvas.drawPath(rightEar, fillPaint);
 
-    // 3. Đầu mèo tròn bầu bĩnh
     canvas.drawOval(
       Rect.fromCenter(center: Offset(cx, cy), width: w * 0.64, height: h * 0.46),
       fillPaint,
     );
 
-    // 4. Đôi mắt biểu cảm
     final eyePaint = Paint()..color = const Color(0xFF0E1015);
     canvas.drawCircle(Offset(cx - w * 0.13, cy - h * 0.01), 3.0, eyePaint);
     canvas.drawCircle(Offset(cx + w * 0.13, cy - h * 0.01), 3.0, eyePaint);
 
-    // 5. Râu mèo tối giản hai bên
     final whiskerPaint = Paint()
       ..color = Colors.white70
       ..strokeWidth = 1.4
       ..strokeCap = StrokeCap.round;
-    canvas.drawLine(Offset(cx - w * 0.32, cy), Offset(cx - w * 0.42, cy - 2), whiskerPaint);
-    canvas.drawLine(Offset(cx + w * 0.32, cy), Offset(cx + w * 0.42, cy - 2), whiskerPaint);
+    canvas.drawLine(
+        Offset(cx - w * 0.32, cy), Offset(cx - w * 0.42, cy - 2), whiskerPaint);
+    canvas.drawLine(
+        Offset(cx + w * 0.32, cy), Offset(cx + w * 0.42, cy - 2), whiskerPaint);
   }
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-/// Painter vẽ từng nét với màu sắc và độ dày riêng biệt
 class MultiColorStrokePainter extends CustomPainter {
   final List<StrokeModel> strokes;
   final double scaleX;
@@ -1485,7 +1435,6 @@ class MultiColorStrokePainter extends CustomPainter {
   bool shouldRepaint(covariant MultiColorStrokePainter oldDelegate) => true;
 }
 
-/// Widget hình nền động (Beach / Spring / Starry Night)
 class AnimatedBackgroundLayer extends StatefulWidget {
   final BgTheme theme;
   final bool isAmoledBlack;
@@ -1580,7 +1529,6 @@ class _BackgroundThemePainter extends CustomPainter {
       canvas.drawRect(rect, bg);
     }
 
-    // Ánh nắng phản chiếu lung linh trên mặt biển
     final sunGlow = Paint()
       ..shader = RadialGradient(
         colors: [
@@ -1594,7 +1542,6 @@ class _BackgroundThemePainter extends CustomPainter {
     canvas.drawCircle(
         Offset(size.width * 0.78, size.height * 0.16), 140, sunGlow);
 
-    // 3 lớp sóng biển nhấp nhô mượt mà
     for (int layer = 0; layer < 3; layer++) {
       final wavePaint = Paint()
         ..color = const Color(0xFF38BDF8)
@@ -1625,7 +1572,6 @@ class _BackgroundThemePainter extends CustomPainter {
       canvas.drawRect(rect, bg);
     }
 
-    // 24 cánh hoa anh đào rơi bay lơ lửng trong gió
     final petalPaint = Paint()
       ..color = const Color(0xFFF9A8D4).withValues(alpha: 0.35);
 
@@ -1659,7 +1605,6 @@ class _BackgroundThemePainter extends CustomPainter {
       canvas.drawRect(rect, bg);
     }
 
-    // Các vì sao lấp lánh
     for (int i = 0; i < 45; i++) {
       final x = ((i * 73) % 100) / 100.0 * size.width;
       final y = ((i * 139) % 100) / 100.0 * size.height;
@@ -1670,7 +1615,6 @@ class _BackgroundThemePainter extends CustomPainter {
       canvas.drawCircle(Offset(x, y), (i % 3 == 0) ? 1.8 : 1.1, starPaint);
     }
 
-    // Sao băng bay ngang qua bầu trời theo chu kỳ
     final meteorT = (progress * 2.0) % 1.0;
     if (meteorT < 0.35) {
       final norm = meteorT / 0.35;
