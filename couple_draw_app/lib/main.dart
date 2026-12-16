@@ -1290,7 +1290,7 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
                       borderRadius: BorderRadius.circular(20),
                     ),
                   ),
-                  onPressed: _importMiFitnessFile,
+                  onPressed: _importMiFitnessFolder,
                   icon: const Icon(Icons.folder_open_rounded, size: 18),
                   label: Text(
                     hasBandConfig
