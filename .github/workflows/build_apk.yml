@@ -1,0 +1,18 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - run: flutter pub get
+        working-directory: ./couple_draw_app
+      - run: flutter build apk --release
+        working-directory: ./couple_draw_app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: couple_draw_app/build/app/outputs/flutter-apk/app-release.apk
