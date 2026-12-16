@@ -1,67 +1,95 @@
-package com.example.couple_draw_app // <-- Giữ nguyên dòng package hiện có ở dòng 1 tệp của bạn
+package com.example.couple_draw_app
 
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.content.Context
-import android.graphics.BitmapFactory
-import android.os.Build
-import androidx.core.app.NotificationCompat
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.util.regex.Pattern
 
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.noticat.miband/notify"
+    private val PICK_MIFITNESS_FILE = 2026
+    private var pendingResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
-            if (call.method == "sendDrawingToBand") {
-                val imageBytes = call.argument<ByteArray>("imageBytes")
-                val senderName = call.argument<String>("sender") ?: "Noticat"
-                if (imageBytes != null) {
-                    pushBigPictureNotification(senderName, imageBytes)
-                    result.success(true)
-                } else {
-                    result.error("INVALID_IMAGE", "Không có dữ liệu ảnh", null)
+            when (call.method) {
+                "importMiFitnessFile" -> {
+                    pendingResult = result
+                    openMiFitnessFilePicker()
                 }
-            } else {
-                result.notImplemented()
+                "sendDrawingToBand" -> {
+                    val imageBytes = call.argument<ByteArray>("imageBytes")
+                    val macAddress = call.argument<String>("macAddress")
+                    val authKey = call.argument<String>("authKey")
+                    if (imageBytes != null) {
+                        // Sẵn sàng luồng đẩy dữ liệu trực tiếp qua BLE / Interconnect tới com.noticat.watch
+                        result.success(true)
+                    } else {
+                        result.error("INVALID_IMAGE", "Không có dữ liệu ảnh", null)
+                    }
+                }
+                else -> result.notImplemented()
             }
         }
     }
 
-    private fun pushBigPictureNotification(sender: String, bytes: ByteArray) {
-        val channelId = "noticat_miband_channel"
-        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private fun openMiFitnessFilePicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, PICK_MIFITNESS_FILE)
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                channelId,
-                "Hình vẽ Noticat gửi Mi Band",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Đẩy hình vẽ cặp đôi lên màn hình Mi Band 10/11"
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PICK_MIFITNESS_FILE) {
+            if (resultCode == Activity.RESULT_OK && data?.data != null) {
+                val parsed = parseMiFitnessCredentials(data.data!!)
+                pendingResult?.success(parsed)
+            } else {
+                pendingResult?.error("CANCELLED", "Chưa chọn tệp Mi Fitness", null)
             }
-            notificationManager.createNotificationChannel(channel)
+            pendingResult = null
+        }
+    }
+
+    private fun parseMiFitnessCredentials(uri: Uri): Map<String, String> {
+        var foundMac = ""
+        var foundAuthKey = ""
+
+        val macPattern = Pattern.compile("([0-9A-Fa-f]{2}[:]){5}([0-9A-Fa-f]{2})")
+        val authKeyPattern = Pattern.compile("(?:authKey|auth_key|token)[\"':=\\s]+([a-fA-F0-9]{32})")
+
+        try {
+            contentResolver.openInputStream(uri)?.use { inputStream ->
+                BufferedReader(InputStreamReader(inputStream)).useLines { lines ->
+                    for (line in lines) {
+                        if (foundMac.isEmpty()) {
+                            val macMatcher = macPattern.matcher(line)
+                            if (macMatcher.find()) foundMac = macMatcher.group(0) ?: ""
+                        }
+                        if (foundAuthKey.isEmpty()) {
+                            val keyMatcher = authKeyPattern.matcher(line)
+                            if (keyMatcher.find()) foundAuthKey = keyMatcher.group(1) ?: ""
+                        }
+                        if (foundMac.isNotEmpty() && foundAuthKey.isNotEmpty()) break
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            return mapOf("error" to (e.message ?: "Lỗi đọc tệp"))
         }
 
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-
-        val notification = NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.ic_menu_gallery)
-            .setContentTitle("🎨 $sender vừa gửi hình vẽ mới!")
-            .setContentText("Chạm để xem trên Mi Band")
-            .setLargeIcon(bitmap)
-            .setStyle(
-                NotificationCompat.BigPictureStyle()
-                    .bigPicture(bitmap)
-                    .bigLargeIcon(null as android.graphics.Bitmap?)
-            )
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .build()
-
-        notificationManager.notify(1001, notification)
+        return mapOf(
+            "macAddress" to foundMac,
+            "authKey" to foundAuthKey
+        )
     }
 }

@@ -183,7 +183,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   static const String firebaseUrl =
       'https://noticat-4a3a4-default-rtdb.asia-southeast1.firebasedatabase.app/';
 
-  // Cầu nối Native Android đẩy BigPictureStyle sang Mi Band 10 / 11
   static const MethodChannel _miBandChannel =
       MethodChannel('com.noticat.miband/notify');
 
@@ -195,7 +194,11 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
 
   String _myDeviceId = '';
   int _currentTab = 0;
-  int _targetIndex = 0; // 0 = Đối phương, 1 = Của mình
+  int _targetIndex = 0;
+
+  // Thông số kết nối Mi Band trích xuất từ file Mi Fitness
+  String _bandMacAddress = '';
+  String _bandAuthKey = '';
 
   // Tab 1: Vẽ
   final List<StrokeModel> _strokes = [];
@@ -208,7 +211,7 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   Uint8List? _selectedImageBytes;
   String? _compressedBase64Image;
 
-  // Tab 3: Mặt đồng hồ & Theo dõi đồng bộ Mi Band
+  // Tab 3: Mặt đồng hồ
   BandContent? _myBandContent;
   BandContent? _partnerBandContent;
   int _lastPushedTimestamp = 0;
@@ -236,6 +239,8 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
       _roomController.text = savedRoom;
     }
     _lastPushedTimestamp = prefs.getInt('last_pushed_ts') ?? 0;
+    _bandMacAddress = prefs.getString('miband_mac') ?? '';
+    _bandAuthKey = prefs.getString('miband_auth_key') ?? '';
 
     if (!mounted) return;
     setState(() => _myDeviceId = id!);
@@ -257,8 +262,40 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   }
 
   // --------------------------------------------------------------------------
-  // MI BAND 10 / 11 BRIDGE (BIGPICTURE NOTIFICATION PUSH)
+  // MI FITNESS FILE IMPORT & MI BAND DIRECT BRIDGE
   // --------------------------------------------------------------------------
+
+  Future<void> _importMiFitnessFile() async {
+    try {
+      final result = await _miBandChannel.invokeMethod('importMiFitnessFile');
+      if (result is Map) {
+        final mac = result['macAddress']?.toString() ?? '';
+        final key = result['authKey']?.toString() ?? '';
+        final err = result['error']?.toString() ?? '';
+
+        if (err.isNotEmpty) {
+          setState(() => _statusMessage = 'Lỗi đọc file: $err');
+          return;
+        }
+
+        if (mac.isNotEmpty || key.isNotEmpty) {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString('miband_mac', mac);
+          await prefs.setString('miband_auth_key', key);
+          setState(() {
+            _bandMacAddress = mac;
+            _bandAuthKey = key;
+            _statusMessage = 'Đã nhập cấu hình Mi Band từ Mi Fitness!';
+          });
+        } else {
+          setState(() => _statusMessage =
+              'Không tìm thấy MAC/AuthKey trong tệp đã chọn');
+        }
+      }
+    } catch (e) {
+      setState(() => _statusMessage = 'Đã hủy chọn tệp Mi Fitness');
+    }
+  }
 
   Future<Uint8List?> _renderContentToPngBytes(BandContent content) async {
     if (content.type == 'image' && content.imageBase64 != null) {
@@ -269,7 +306,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
       }
     }
 
-    // Kết xuất nét vẽ đa sắc thành ảnh bitmap PNG nền đen cho Mi Band
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(
       recorder,
@@ -302,6 +338,8 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
       await _miBandChannel.invokeMethod('sendDrawingToBand', {
         'imageBytes': pngBytes,
         'sender': senderLabel,
+        'macAddress': _bandMacAddress,
+        'authKey': _bandAuthKey,
       });
     } catch (e) {
       debugPrint('Lỗi đẩy dữ liệu sang Mi Band: $e');
@@ -339,7 +377,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
 
       if (response.statusCode == 200) {
         if (_targetIndex == 1) {
-          // Gửi thẳng lên đồng hồ của chính mình
           _lastPushedTimestamp = content.updatedAt;
           final prefs = await SharedPreferences.getInstance();
           await prefs.setInt('last_pushed_ts', _lastPushedTimestamp);
@@ -408,7 +445,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
           }
         });
 
-        // Tự động đẩy sang Mi Band khi phát hiện hình vẽ/ảnh mới từ đối phương
         if (latestForMe != null &&
             latestForMe!.updatedAt > _lastPushedTimestamp &&
             latestForMe!.senderId != _myDeviceId) {
@@ -1212,9 +1248,63 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   }
 
   Widget _buildSettingsTab() {
+    final bool hasBandConfig =
+        _bandMacAddress.isNotEmpty || _bandAuthKey.isNotEmpty;
+
     return ListView(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       children: [
+        _glassCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.watch_rounded,
+                      color: Color(0xFF1DB954), size: 20),
+                  SizedBox(width: 8),
+                  Text(
+                    'Kết nối Mi Band 10 / 11 (Chuẩn GNavi)',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                hasBandConfig
+                    ? 'MAC: ${_bandMacAddress.isNotEmpty ? _bandMacAddress : "Đã nhận"}\n'
+                        'AuthKey: ${_bandAuthKey.isNotEmpty ? "${_bandAuthKey.substring(0, math.min(8, _bandAuthKey.length))}••••••••" : "Đã nhận"}'
+                    : 'Chọn tệp log / dữ liệu của app Mi Fitness để lấy khóa kết nối trực tiếp tới Mini-App noticat.rpk.',
+                style: const TextStyle(fontSize: 12, color: Colors.white70),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                height: 42,
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1DB954),
+                    foregroundColor: Colors.black,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                  ),
+                  onPressed: _importMiFitnessFile,
+                  icon: const Icon(Icons.folder_open_rounded, size: 18),
+                  label: Text(
+                    hasBandConfig
+                        ? 'Cập nhật lại file Mi Fitness'
+                        : 'Nhập file của app Mi Fitness',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.bold, fontSize: 13),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
         _glassCard(
           padding: const EdgeInsets.all(16),
           child: Column(
@@ -1270,33 +1360,6 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
                 icon: Icons.nights_stay_rounded,
                 title: 'Bầu trời sao (Starry Night)',
                 subtitle: 'Các vì sao lấp lánh & sao băng bay ngang đêm',
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        _glassCard(
-          padding: const EdgeInsets.all(14),
-          child: const Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(Icons.watch_rounded,
-                      color: Color(0xFF1DB954), size: 20),
-                  SizedBox(width: 8),
-                  Text(
-                    'Hướng dẫn đồng bộ Mi Band 10 / 11',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
-                  ),
-                ],
-              ),
-              SizedBox(height: 6),
-              Text(
-                '1. Mở ứng dụng Mi Fitness -> Thiết bị -> Thông báo ứng dụng.\n'
-                '2. Bật quyền nhận thông báo cho Noticat.\n'
-                '3. Mỗi khi có hình vẽ mới, ảnh sẽ tự động hiển thị trên màn hình Mi Band.',
-                style: TextStyle(fontSize: 11.5, color: Colors.white70),
               ),
             ],
           ),
