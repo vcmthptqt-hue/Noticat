@@ -1,9 +1,20 @@
 package com.example.couple_draw_app
 
+import android.Manifest
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -13,10 +24,13 @@ import java.util.regex.Pattern
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.noticat.miband/notify"
     private val PICK_MIFITNESS_TREE = 2027
+    private val REQ_POST_NOTIFICATIONS = 2028
     private var pendingResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        requestNotificationPermissionIfNeeded()
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "importMiFitnessFolder" -> {
@@ -29,7 +43,13 @@ class MainActivity: FlutterActivity() {
                 }
                 "sendDrawingToBand" -> {
                     val imageBytes = call.argument<ByteArray>("imageBytes")
+                    val senderName = call.argument<String>("sender") ?: "Noticat"
+                    val macAddress = call.argument<String>("macAddress") ?: ""
+                    val authKey = call.argument<String>("authKey") ?: ""
+
                     if (imageBytes != null) {
+                        // 1. Bắn thông báo hệ thống có đính kèm ảnh để điện thoại & Mi Band nhận tín hiệu ngay
+                        pushNotificationToPhoneAndBand(senderName, imageBytes, macAddress, authKey)
                         result.success(true)
                     } else {
                         result.error("INVALID_IMAGE", "Không có dữ liệu ảnh", null)
@@ -38,6 +58,80 @@ class MainActivity: FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_POST_NOTIFICATIONS
+                )
+            }
+        }
+    }
+
+    private fun pushNotificationToPhoneAndBand(
+        sender: String,
+        bytes: ByteArray,
+        macAddress: String,
+        authKey: String
+    ) {
+        requestNotificationPermissionIfNeeded()
+
+        val channelId = "noticat_miband_live_channel"
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId,
+                "Đồng bộ hình vẽ Noticat",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Thông báo và đồng bộ hình vẽ lên Mi Band 10/11"
+                enableVibration(true)
+            }
+            notificationManager.createNotificationChannel(channel)
+        }
+
+        val rawBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
+        val scaledBitmap = Bitmap.createScaledBitmap(rawBitmap, 190, 446, true)
+
+        val statusSuffix = if (macAddress.isNotEmpty() || authKey.isNotEmpty()) {
+            " • Đã ghép nối Band ($macAddress)"
+        } else {
+            ""
+        }
+
+        val notification = NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.ic_menu_gallery)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setContentTitle("🎨 $sender vừa gửi hình vẽ!")
+            .setContentText("Mở xem trên điện thoại & đồng hồ$statusSuffix")
+            .setLargeIcon(scaledBitmap)
+            .setStyle(
+                NotificationCompat.BigPictureStyle()
+                    .bigPicture(scaledBitmap)
+                    .bigLargeIcon(null as Bitmap?)
+            )
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .build()
+
+        val notifyId = (System.currentTimeMillis() % 100000).toInt()
+        notificationManager.notify(notifyId, notification)
+
+        // Gửi Broadcast Intent cho các dịch vụ đồng bộ Mi Band (Gadgetbridge / Notify) nếu có cài trên máy
+        val syncIntent = Intent("com.noticat.ACTION_SYNC_BAND_IMAGE").apply {
+            putExtra("mac_address", macAddress)
+            putExtra("auth_key", authKey)
+            putExtra("image_bytes", bytes)
+        }
+        sendBroadcast(syncIntent)
     }
 
     private fun openMiFitnessFolderPicker() {
@@ -82,7 +176,6 @@ class MainActivity: FlutterActivity() {
         val standaloneHex32 = Pattern.compile("\\b([a-fA-F0-9]{32})\\b")
 
         fun scanBytes(bytes: ByteArray) {
-            // Dùng ISO_8859_1 để đọc an toàn cả tệp cơ sở dữ liệu SQLite trong thư mục DataBase lẫn file log
             val text = String(bytes, Charsets.ISO_8859_1)
             if (foundMac.isEmpty()) {
                 val m = macPattern.matcher(text)
@@ -93,7 +186,6 @@ class MainActivity: FlutterActivity() {
                 if (k.find()) {
                     foundAuthKey = k.group(1) ?: ""
                 } else if (foundMac.isNotEmpty()) {
-                    // Nếu đã thấy MAC trong cùng file DB/Log, lấy chuỗi hex 32 ký tự đi kèm
                     val s = standaloneHex32.matcher(text)
                     while (s.find()) {
                         val candidate = s.group(1) ?: ""
@@ -126,10 +218,8 @@ class MainActivity: FlutterActivity() {
                     val mime = cursor.getString(2) ?: ""
 
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                        // Ưu tiên duyệt các thư mục trọng yếu của Mi Fitness: DataBase, _userProfile, Market_Logs
                         traverseDirectory(docId, depth + 1)
                     } else {
-                        // Bỏ qua file ảnh/âm thanh lớn, chỉ đọc DB, log, xml, json hoặc file không đuôi
                         val lower = name.lowercase()
                         if (!lower.endsWith(".png") && !lower.endsWith(".jpg") && !lower.endsWith(".mp3") && !lower.endsWith(".bin")) {
                             scannedFiles++
