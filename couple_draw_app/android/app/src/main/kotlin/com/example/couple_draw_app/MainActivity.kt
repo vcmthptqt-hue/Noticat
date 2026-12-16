@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,7 +12,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -19,17 +22,19 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.util.regex.Pattern
 
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.noticat.miband/notify"
     private val PICK_MIFITNESS_TREE = 2027
-    private val REQ_POST_NOTIFICATIONS = 2028
+    private val REQ_RUNTIME_PERMISSIONS = 2028
     private var pendingResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        requestNotificationPermissionIfNeeded()
+        requestAllRequiredPermissions()
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -48,9 +53,8 @@ class MainActivity: FlutterActivity() {
                     val authKey = call.argument<String>("authKey") ?: ""
 
                     if (imageBytes != null) {
-                        // 1. Bắn thông báo hệ thống có đính kèm ảnh để điện thoại & Mi Band nhận tín hiệu ngay
-                        pushNotificationToPhoneAndBand(senderName, imageBytes, macAddress, authKey)
-                        result.success(true)
+                        val savedPath = dispatchImageToMiBand(senderName, imageBytes, macAddress, authKey)
+                        result.success(savedPath)
                     } else {
                         result.error("INVALID_IMAGE", "Không có dữ liệu ảnh", null)
                     }
@@ -60,28 +64,111 @@ class MainActivity: FlutterActivity() {
         }
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
+    private fun requestAllRequiredPermissions() {
+        val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
             ) {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                    REQ_POST_NOTIFICATIONS
-                )
+                needed.add(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                needed.add(Manifest.permission.BLUETOOTH_SCAN)
+            }
+        }
+        if (needed.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toTypedArray(), REQ_RUNTIME_PERMISSIONS)
         }
     }
 
-    private fun pushNotificationToPhoneAndBand(
+    private fun saveBitmapForBandBridge(bitmap: Bitmap): String {
+        val fileName = "noticat_band.png"
+        try {
+            // 1. Lưu vào thư mục nội bộ app để chia sẻ tức thì không cần quyền bộ nhớ
+            val internalDir = File(filesDir, "noticat_band").apply { if (!exists()) mkdirs() }
+            val internalFile = File(internalDir, fileName)
+            FileOutputStream(internalFile).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+
+            // 2. Đồng bộ ra thư mục công cộng Pictures/Noticat/noticat_band.png cho Notify for Xiaomi / Gadgetbridge
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = contentResolver
+                val selection = "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH}=?"
+                val selectionArgs = arrayOf(fileName, "${Environment.DIRECTORY_PICTURES}/Noticat/")
+                resolver.delete(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, selection, selectionArgs)
+
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Noticat/")
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    }
+                }
+            } else {
+                val pubDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Noticat")
+                if (!pubDir.exists()) pubDir.mkdirs()
+                val pubFile = File(pubDir, fileName)
+                FileOutputStream(pubFile).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+            return "/storage/emulated/0/Pictures/Noticat/$fileName"
+        } catch (_: Exception) {
+            return File(filesDir, "noticat_band/$fileName").absolutePath
+        }
+    }
+
+    private fun dispatchImageToMiBand(
         sender: String,
         bytes: ByteArray,
         macAddress: String,
         authKey: String
-    ) {
-        requestNotificationPermissionIfNeeded()
+    ): String {
+        val rawBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return ""
+        val scaledBitmap = Bitmap.createScaledBitmap(rawBitmap, 190, 446, true)
+        val imagePath = saveBitmapForBandBridge(scaledBitmap)
 
+        // 1. Gửi lệnh cập nhật mặt đồng hồ ảnh trực tiếp sang Notify for Xiaomi (nếu có cài trên máy)
+        val notifyBandIntent = Intent("com.mc.miband1.action.SET_WATCHFACE").apply {
+            setPackage("com.mc.miband1")
+            putExtra("path", imagePath)
+            putExtra("file", imagePath)
+            putExtra("mac", macAddress)
+            putExtra("authKey", authKey)
+        }
+        sendBroadcast(notifyBandIntent)
+
+        // 2. Gửi lệnh đồng bộ ảnh sang Gadgetbridge (nếu dùng Gadgetbridge)
+        val gadgetbridgeIntent = Intent("nodomain.freeyourgadget.gadgetbridge.COMMAND_SET_WATCHFACE").apply {
+            putExtra("EXTRA_WATCHFACE_PATH", imagePath)
+            putExtra("EXTRA_DEVICE_ADDRESS", macAddress)
+        }
+        sendBroadcast(gadgetbridgeIntent)
+
+        // 3. Gửi Broadcast chuẩn cho Mini-App com.noticat.watch & Tasker/MacroDroid
+        val customSyncIntent = Intent("com.noticat.ACTION_SYNC_BAND_IMAGE").apply {
+            putExtra("image_path", imagePath)
+            putExtra("mac_address", macAddress)
+            putExtra("auth_key", authKey)
+            putExtra("image_bytes", bytes)
+        }
+        sendBroadcast(customSyncIntent)
+
+        // 4. Thông báo trạng thái trên điện thoại
         val channelId = "noticat_miband_live_channel"
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -91,47 +178,32 @@ class MainActivity: FlutterActivity() {
                 "Đồng bộ hình vẽ Noticat",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Thông báo và đồng bộ hình vẽ lên Mi Band 10/11"
+                description = "Đồng bộ hình vẽ trực tiếp lên Mi Band 10/11"
                 enableVibration(true)
             }
             notificationManager.createNotificationChannel(channel)
         }
 
-        val rawBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
-        val scaledBitmap = Bitmap.createScaledBitmap(rawBitmap, 190, 446, true)
-
-        val statusSuffix = if (macAddress.isNotEmpty() || authKey.isNotEmpty()) {
-            " • Đã ghép nối Band ($macAddress)"
-        } else {
-            ""
-        }
-
+        val bandInfo = if (macAddress.isNotEmpty()) " • Band: $macAddress" else ""
         val notification = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.ic_menu_gallery)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setContentTitle("🎨 $sender vừa gửi hình vẽ!")
-            .setContentText("Mở xem trên điện thoại & đồng hồ$statusSuffix")
+            .setContentText("Đã xuất ảnh đồng bộ đồng hồ$bandInfo")
             .setLargeIcon(scaledBitmap)
             .setStyle(
                 NotificationCompat.BigPictureStyle()
                     .bigPicture(scaledBitmap)
                     .bigLargeIcon(null as Bitmap?)
             )
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .build()
 
         val notifyId = (System.currentTimeMillis() % 100000).toInt()
         notificationManager.notify(notifyId, notification)
 
-        // Gửi Broadcast Intent cho các dịch vụ đồng bộ Mi Band (Gadgetbridge / Notify) nếu có cài trên máy
-        val syncIntent = Intent("com.noticat.ACTION_SYNC_BAND_IMAGE").apply {
-            putExtra("mac_address", macAddress)
-            putExtra("auth_key", authKey)
-            putExtra("image_bytes", bytes)
-        }
-        sendBroadcast(syncIntent)
+        return imagePath
     }
 
     private fun openMiFitnessFolderPicker() {
