@@ -265,9 +265,9 @@ class _NoticatHomeScreenState extends State<NoticatHomeScreen> {
   // MI FITNESS FILE IMPORT & MI BAND DIRECT BRIDGE
   // --------------------------------------------------------------------------
 
-  Future<void> _importMiFitnessFile() async {
+  Future<void> _importMiFitnessFolder() async {
     try {
-      final result = await _miBandChannel.invokeMethod('importMiFitnessFile');
+      final result = await _miBandChannel.invokeMethod('importMiFitnessFolder');
       if (result is Map) {
         final mac = result['macAddress']?.toString() ?? '';
         final key = result['authKey']?.toString() ?? '';

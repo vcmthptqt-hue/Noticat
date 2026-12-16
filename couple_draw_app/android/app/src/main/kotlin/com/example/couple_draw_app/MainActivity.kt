@@ -3,30 +3,29 @@ package com.example.couple_draw_app
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
-import java.io.InputStream
 import java.util.regex.Pattern
-import java.util.zip.ZipInputStream
 
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.noticat.miband/notify"
-    private val PICK_MIFITNESS_FILE = 2026
+    private val PICK_MIFITNESS_TREE = 2027
     private var pendingResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
-                "importMiFitnessFile" -> {
+                "importMiFitnessFolder" -> {
                     if (pendingResult != null) {
-                        pendingResult?.error("BUSY", "Đang mở trình chọn tệp", null)
+                        pendingResult?.error("BUSY", "Đang mở trình chọn thư mục", null)
                         pendingResult = null
                     }
                     pendingResult = result
-                    openMiFitnessFilePicker()
+                    openMiFitnessFolderPicker()
                 }
                 "sendDrawingToBand" -> {
                     val imageBytes = call.argument<ByteArray>("imageBytes")
@@ -41,94 +40,133 @@ class MainActivity: FlutterActivity() {
         }
     }
 
-    private fun openMiFitnessFilePicker() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    private fun openMiFitnessFolderPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
         }
-        startActivityForResult(Intent.createChooser(intent, "Chọn tệp Mi Fitness"), PICK_MIFITNESS_FILE)
+        startActivityForResult(intent, PICK_MIFITNESS_TREE)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == PICK_MIFITNESS_FILE) {
+        if (requestCode == PICK_MIFITNESS_TREE) {
             val res = pendingResult
             pendingResult = null
-            if (resultCode == Activity.RESULT_OK && data?.data != null) {
-                val parsed = parseMiFitnessUri(data.data!!)
+            val treeUri = data?.data
+            if (resultCode == Activity.RESULT_OK && treeUri != null) {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Exception) {}
+
+                val parsed = scanMiFitnessTree(treeUri)
                 res?.success(parsed)
             } else {
-                res?.success(mapOf("error" to "Bạn đã hủy chọn tệp"))
+                res?.success(mapOf("error" to "Bạn đã hủy chọn thư mục Mi Fitness"))
             }
         }
     }
 
-    private fun parseMiFitnessUri(uri: Uri): Map<String, String> {
+    private fun scanMiFitnessTree(treeUri: Uri): Map<String, String> {
         var foundMac = ""
         var foundAuthKey = ""
         var scannedFiles = 0
 
         val macPattern = Pattern.compile("([0-9A-Fa-f]{2}[:\\-]){5}([0-9A-Fa-f]{2})")
-        val authKeyPattern = Pattern.compile("(?:authKey|auth_key|token|encryptKey|secretKey|key)[\"':=\\s]+([a-fA-F0-9]{32})", Pattern.CASE_INSENSITIVE)
+        val authKeyPattern = Pattern.compile("(?:authKey|auth_key|token|encryptKey|secretKey|key)[^a-fA-F0-9]{1,8}([a-fA-F0-9]{32})", Pattern.CASE_INSENSITIVE)
+        val standaloneHex32 = Pattern.compile("\\b([a-fA-F0-9]{32})\\b")
 
-        fun scanText(text: String) {
+        fun scanBytes(bytes: ByteArray) {
+            // Dùng ISO_8859_1 để đọc an toàn cả tệp cơ sở dữ liệu SQLite trong thư mục DataBase lẫn file log
+            val text = String(bytes, Charsets.ISO_8859_1)
             if (foundMac.isEmpty()) {
                 val m = macPattern.matcher(text)
                 if (m.find()) foundMac = (m.group(0) ?: "").replace("-", ":").uppercase()
             }
             if (foundAuthKey.isEmpty()) {
                 val k = authKeyPattern.matcher(text)
-                if (k.find()) foundAuthKey = k.group(1) ?: ""
+                if (k.find()) {
+                    foundAuthKey = k.group(1) ?: ""
+                } else if (foundMac.isNotEmpty()) {
+                    // Nếu đã thấy MAC trong cùng file DB/Log, lấy chuỗi hex 32 ký tự đi kèm
+                    val s = standaloneHex32.matcher(text)
+                    while (s.find()) {
+                        val candidate = s.group(1) ?: ""
+                        if (candidate != "00000000000000000000000000000000") {
+                            foundAuthKey = candidate
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        fun traverseDirectory(parentDocId: String, depth: Int) {
+            if (depth > 3 || (foundMac.isNotEmpty() && foundAuthKey.isNotEmpty())) return
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+
+            contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                ),
+                null, null, null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (foundMac.isNotEmpty() && foundAuthKey.isNotEmpty()) break
+                    val docId = cursor.getString(0)
+                    val name = cursor.getString(1) ?: ""
+                    val mime = cursor.getString(2) ?: ""
+
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        // Ưu tiên duyệt các thư mục trọng yếu của Mi Fitness: DataBase, _userProfile, Market_Logs
+                        traverseDirectory(docId, depth + 1)
+                    } else {
+                        // Bỏ qua file ảnh/âm thanh lớn, chỉ đọc DB, log, xml, json hoặc file không đuôi
+                        val lower = name.lowercase()
+                        if (!lower.endsWith(".png") && !lower.endsWith(".jpg") && !lower.endsWith(".mp3") && !lower.endsWith(".bin")) {
+                            scannedFiles++
+                            val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                            try {
+                                contentResolver.openInputStream(fileUri)?.use { input ->
+                                    val buffer = ByteArrayOutputStream()
+                                    val chunk = ByteArray(4096)
+                                    var len: Int
+                                    var total = 0
+                                    while (input.read(chunk).also { len = it } != -1 && total < 4 * 1024 * 1024) {
+                                        buffer.write(chunk, 0, len)
+                                        total += len
+                                    }
+                                    scanBytes(buffer.toByteArray())
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
             }
         }
 
         try {
-            val rawBytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return mapOf("error" to "Không thể mở luồng đọc tệp từ bộ nhớ")
-
-            // Kiểm tra chữ ký file ZIP (PK..)
-            if (rawBytes.size >= 4 && rawBytes[0] == 0x50.toByte() && rawBytes[1] == 0x4B.toByte()) {
-                ZipInputStream(rawBytes.inputStream()).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        if (!entry.isDirectory) {
-                            scannedFiles++
-                            val content = readEntrySafely(zis)
-                            scanText(content)
-                            if (foundMac.isNotEmpty() && foundAuthKey.isNotEmpty()) break
-                        }
-                        entry = zis.nextEntry
-                    }
-                }
-            } else {
-                scannedFiles = 1
-                scanText(String(rawBytes, Charsets.UTF_8))
-            }
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            traverseDirectory(rootDocId, 0)
         } catch (e: Exception) {
-            return mapOf("error" to "Lỗi giải mã tệp: ${e.message}")
+            return mapOf("error" to "Lỗi duyệt thư mục: ${e.message}")
         }
 
         if (foundMac.isEmpty() && foundAuthKey.isEmpty()) {
-            return mapOf("error" to "Đã quét $scannedFiles tệp nhưng không thấy MAC hoặc AuthKey 32 ký tự")
+            return mapOf("error" to "Đã quét $scannedFiles tệp trong thư mục nhưng chưa thấy MAC/AuthKey")
         }
 
         return mapOf(
             "macAddress" to foundMac,
             "authKey" to foundAuthKey
         )
-    }
-
-    private fun readEntrySafely(input: InputStream): String {
-        val buffer = ByteArrayOutputStream()
-        val data = ByteArray(4096)
-        var count: Int
-        var total = 0
-        // Giới hạn đọc tối đa 5MB mỗi tệp con để tránh tràn RAM
-        while (input.read(data).also { count = it } != -1 && total < 5 * 1024 * 1024) {
-            buffer.write(data, 0, count)
-            total += count
-        }
-        return buffer.toString("UTF-8")
     }
 }
